@@ -6,6 +6,7 @@ import re
 import socket
 import time
 from collections import defaultdict, deque
+from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote, unquote, urlparse
 
@@ -36,7 +37,7 @@ BROWSER_HEADERS = {
 
 app = FastAPI(
     title="Video Downloader API",
-    version="2.0.0",
+    version="2.1.0",
     description="Snapchat Spotlight & multi-platform public video downloader",
 )
 
@@ -50,7 +51,7 @@ app.add_middleware(
 
 
 # ---------------------------------------------------------------------------
-# Rate Limiting & Optional API Key.
+# Rate Limiting & Optional API Key
 # ---------------------------------------------------------------------------
 _rate_buckets: dict[str, deque[float]] = defaultdict(deque)
 
@@ -155,140 +156,229 @@ def is_likely_video_url(url: str) -> bool:
     lower = url.lower()
     if any(ext in lower for ext in (".jpg", ".jpeg", ".png", ".webp", ".svg", ".css", ".js")):
         return False
+    if re.search(r"\.(?:256|400|410|1023|1400)\.", lower):
+        return False
     if "sc-cdn.net" in lower or ".mp4" in lower or "video" in lower:
         return True
     return False
 
 
+def is_clean_snapchat_url(url: str) -> bool:
+    return bool(re.search(r"\.1034\.", url))
+
+
+def extract_media_hash(url: str) -> Optional[str]:
+    m = re.search(r"/([A-Za-z0-9_-]{8,})\.(?:\d+)\.", url)
+    return m.group(1) if m else None
+
+
 def _extract_id_from_snapchat_url(url: str) -> str:
     match = re.search(r"/(?:spotlight|t|highlight)/([A-Za-z0-9_-]+)", url)
-    return match.group(1)[:24] if match else "spotlight"
+    return match.group(1)[:64] if match else "spotlight"
+
+
+def _extract_username_from_url(url: str) -> Optional[str]:
+    m = re.search(r"snapchat\.com/(?:@|add/)([A-Za-z0-9._-]+)", url)
+    return m.group(1) if m else None
 
 
 # ---------------------------------------------------------------------------
-# Snapchat Extractor (Primary) + yt-dlp (Fallback / Multi-Platform)
+# Snapchat Extractor (Clean .1034. prioritized + Creator Profile Lookup)
 # ---------------------------------------------------------------------------
-def _walk_json_for_snapchat_media(node: Any, found: dict[str, Any]) -> None:
+def _walk_json_for_snapchat_media(
+    node: Any,
+    found: dict[str, Any],
+    target_id: Optional[str] = None,
+    inside_target: bool = False,
+) -> None:
     if isinstance(node, dict):
+        node_ids = []
+        for id_key in ("id", "storyId", "snapId"):
+            val = node.get(id_key)
+            if isinstance(val, str):
+                node_ids.append(val)
+            elif isinstance(val, dict) and isinstance(val.get("value"), str):
+                node_ids.append(val["value"])
+
+        is_target = inside_target or (bool(target_id) and target_id in node_ids)
+
+        urls_here: list[str] = []
         for key in ("contentUrl", "mediaUrl", "videoUrl"):
             val = node.get(key)
             if isinstance(val, str) and is_likely_video_url(val):
-                if not found.get("download_url") or "sc-cdn.net" in val:
-                    found["download_url"] = val
+                urls_here.append(val)
 
         snap_urls = node.get("snapUrls")
         if isinstance(snap_urls, dict):
             for k in ("mediaUrl", "mp4Url", "url"):
                 val = snap_urls.get(k)
                 if isinstance(val, str) and is_likely_video_url(val):
-                    found.setdefault("download_url", val)
+                    urls_here.append(val)
 
-        if not found.get("thumbnail"):
+        for u in urls_here:
+            if is_clean_snapchat_url(u):
+                if is_target or not found.get("clean_url"):
+                    found["clean_url"] = u
+            else:
+                if is_target or not found.get("fallback_url"):
+                    found["fallback_url"] = u
+
+        if not found.get("thumbnail") or is_target:
             for key in ("thumbnailUrl", "previewUrl", "posterUrl"):
                 val = node.get(key)
                 if isinstance(val, str) and val.startswith("http"):
                     found["thumbnail"] = val
                     break
+                elif isinstance(val, dict) and isinstance(val.get("value"), str):
+                    found["thumbnail"] = val["value"]
+                    break
 
-        if not found.get("title"):
+        if not found.get("title") or is_target:
             for key in ("description", "title", "name"):
                 val = node.get(key)
                 if isinstance(val, str) and val.strip():
                     found["title"] = val.strip()
                     break
 
-        if not found.get("duration") and isinstance(node.get("durationMs"), (int, float)):
+        if (not found.get("duration") or is_target) and isinstance(
+            node.get("durationMs"), (int, float)
+        ):
             found["duration"] = round(float(node["durationMs"]) / 1000.0, 2)
 
-        if not found.get("width") and isinstance(node.get("width"), int):
+        if (not found.get("width") or is_target) and isinstance(node.get("width"), int):
             found["width"] = node["width"]
-        if not found.get("height") and isinstance(node.get("height"), int):
+        if (not found.get("height") or is_target) and isinstance(node.get("height"), int):
             found["height"] = node["height"]
 
-        if not found.get("creator"):
-            creator = node.get("creator")
-            if isinstance(creator, dict):
-                person = (
-                    creator.get("personCreator")
-                    or creator.get("publicProfileInfo")
-                    or creator
-                )
+        creator = node.get("creator")
+        if isinstance(creator, dict) and (is_target or not found.get("creator_username")):
+            for subkey in ("personCreator", "publicProfileInfo", "businessProfileInfo"):
+                person = creator.get(subkey)
                 if isinstance(person, dict):
-                    name = (
-                        person.get("displayName")
-                        or person.get("name")
-                        or person.get("username")
+                    uname = person.get("username") or _extract_username_from_url(
+                        person.get("url", "")
                     )
-                    if isinstance(name, str) and name.strip():
-                        found["creator"] = name.strip()
+                    dname = person.get("displayName") or person.get("name") or uname
+                    if isinstance(uname, str) and uname.strip():
+                        found["creator_username"] = uname.strip()
+                    if isinstance(dname, str) and dname.strip():
+                        found["creator"] = dname.strip()
+                    break
+            if not found.get("creator_username") and isinstance(creator.get("username"), str):
+                found["creator_username"] = creator["username"].strip()
+                found.setdefault("creator", creator.get("name") or found["creator_username"])
 
-        for v in node.values():
-            _walk_json_for_snapchat_media(v, found)
+        for k, v in node.items():
+            if k == "spotlightStories" and isinstance(v, list) and v:
+                _walk_json_for_snapchat_media(v[0], found, target_id, is_target)
+            else:
+                _walk_json_for_snapchat_media(v, found, target_id, is_target)
 
     elif isinstance(node, list):
         for item in node:
-            _walk_json_for_snapchat_media(item, found)
+            _walk_json_for_snapchat_media(item, found, target_id, inside_target)
+
+
+def _find_matching_clean_url_in_html(
+    html: str, target_id: str, media_hash: Optional[str]
+) -> Optional[str]:
+    unescaped = (
+        html.replace('\\"', '"')
+        .replace("\\/", "/")
+        .replace("\\u0026", "&")
+        .replace("\\u003d", "=")
+    )
+
+    if media_hash:
+        pattern = rf"https://(?:cf-st|bolt-gcdn|cf-vod)\.sc-cdn\.net/[^\s\"'<>\\,}}\]]*{re.escape(media_hash)}\.1034\.[^\s\"'<>\\,}}\]]+"
+        m = re.search(pattern, unescaped)
+        if m:
+            return m.group(0)
+
+    soup = BeautifulSoup(html, "html.parser")
+    next_tag = soup.find("script", id="__NEXT_DATA__")
+    if next_tag and next_tag.string:
+        try:
+            data = json.loads(next_tag.string)
+            found: dict[str, Any] = {}
+            _walk_json_for_snapchat_media(data, found, target_id=target_id)
+            if found.get("clean_url"):
+                return found["clean_url"]
+        except json.JSONDecodeError:
+            pass
+
+    if target_id and target_id in unescaped:
+        matches = re.findall(
+            r"https://(?:cf-st|bolt-gcdn|cf-vod)\.sc-cdn\.net/[^\s\"'<>\\,}\]]+\.1034\.[^\s\"'<>\\,}\]]+",
+            unescaped,
+        )
+        if matches:
+            return matches[0]
+
+    return None
 
 
 def parse_snapchat_html(html: str, final_url: str) -> Optional[dict[str, Any]]:
     soup = BeautifulSoup(html, "html.parser")
+    video_id = _extract_id_from_snapchat_url(final_url)
     found: dict[str, Any] = {}
 
-    # 1. Classic __NEXT_DATA__
+    url_uname = _extract_username_from_url(final_url)
+    if url_uname:
+        found["creator_username"] = url_uname
+
     next_data_tag = soup.find("script", id="__NEXT_DATA__")
     if next_data_tag and next_data_tag.string:
         try:
             data = json.loads(next_data_tag.string)
-            _walk_json_for_snapchat_media(data, found)
+            _walk_json_for_snapchat_media(data, found, target_id=video_id)
         except json.JSONDecodeError:
             pass
 
-    # 2. JSON-LD (Schema.org VideoObject)
-    if not found.get("download_url"):
-        for ld_tag in soup.find_all("script", type="application/ld+json"):
-            if not ld_tag.string:
-                continue
-            try:
-                ld_data = json.loads(ld_tag.string)
-                _walk_json_for_snapchat_media(ld_data, found)
-            except json.JSONDecodeError:
-                continue
+    for ld_tag in soup.find_all("script", type="application/ld+json"):
+        if not ld_tag.string:
+            continue
+        try:
+            ld_data = json.loads(ld_tag.string)
+            _walk_json_for_snapchat_media(ld_data, found, target_id=video_id)
+        except json.JSONDecodeError:
+            continue
 
-    # 3. Next.js App Router RSC payload (self.__next_f) / inline scripts
-    if not found.get("download_url"):
-        unescaped_html = (
-            html.replace('\\"', '"')
-            .replace("\\/", "/")
-            .replace("\\u0026", "&")
-            .replace("\\u003d", "=")
+    unescaped_html = (
+        html.replace('\\"', '"')
+        .replace("\\/", "/")
+        .replace("\\u0026", "&")
+        .replace("\\u003d", "=")
+    )
+    if not found.get("clean_url"):
+        clean_matches = re.findall(
+            r"https://(?:cf-st|bolt-gcdn|cf-vod)\.sc-cdn\.net/[^\s\"'<>\\,}\]]+\.1034\.[^\s\"'<>\\,}\]]+",
+            unescaped_html,
         )
-        content_url_matches = re.findall(
-            r'"contentUrl"\s*:\s*"(https://[^"]+)"', unescaped_html
-        )
-        for candidate in content_url_matches:
+        if clean_matches:
+            found["clean_url"] = clean_matches[0]
+
+    if not found.get("clean_url") and not found.get("fallback_url"):
+        for candidate in re.findall(r'"contentUrl"\s*:\s*"(https://[^"]+)"', unescaped_html):
             if is_likely_video_url(candidate):
-                found["download_url"] = candidate
+                found["fallback_url"] = candidate
                 break
 
-        if not found.get("download_url"):
-            cdn_matches = re.findall(
-                r"https://(?:cf-st|bolt-gcdn|cf-vod)\.sc-cdn\.net/[^\s\"'<>\\,}\]]+",
-                unescaped_html,
-            )
-            for candidate in cdn_matches:
-                if is_likely_video_url(candidate):
-                    found["download_url"] = candidate
-                    break
+    if not found.get("clean_url") and not found.get("fallback_url"):
+        for candidate in re.findall(
+            r"https://(?:cf-st|bolt-gcdn|cf-vod)\.sc-cdn\.net/[^\s\"'<>\\,}\]]+",
+            unescaped_html,
+        ):
+            if is_likely_video_url(candidate):
+                found["fallback_url"] = candidate
+                break
 
-        if not found.get("thumbnail"):
-            thumb_match = re.search(
-                r'"thumbnailUrl"\s*:\s*"(https://[^"]+)"', unescaped_html
-            )
-            if thumb_match:
-                found["thumbnail"] = thumb_match.group(1)
+    if not found.get("creator_username"):
+        m_user = re.search(r'"username"\s*:\s*"([A-Za-z0-9._-]+)"', unescaped_html)
+        if m_user:
+            found["creator_username"] = m_user.group(1)
 
-    # 4. OpenGraph / HTML <video> fallback
-    if not found.get("download_url"):
+    if not found.get("clean_url") and not found.get("fallback_url"):
         meta_video = (
             soup.find("meta", property="og:video:secure_url")
             or soup.find("meta", property="og:video")
@@ -298,19 +388,10 @@ def parse_snapchat_html(html: str, final_url: str) -> Optional[dict[str, Any]]:
         if meta_video and meta_video.get("content"):
             cand = meta_video["content"].strip()
             if is_likely_video_url(cand):
-                found["download_url"] = cand
+                found["fallback_url"] = cand
 
-    if not found.get("download_url"):
-        video_tag = soup.find("video")
-        if video_tag:
-            src = video_tag.get("src")
-            if not src:
-                source_tag = video_tag.find("source")
-                src = source_tag.get("src") if source_tag else None
-            if src and is_likely_video_url(src):
-                found["download_url"] = src
-
-    if not found.get("download_url"):
+    chosen_url = found.get("clean_url") or found.get("fallback_url")
+    if not chosen_url:
         return None
 
     if not found.get("title"):
@@ -329,28 +410,31 @@ def parse_snapchat_html(html: str, final_url: str) -> Optional[dict[str, Any]]:
         if og_img and og_img.get("content"):
             found["thumbnail"] = og_img["content"].strip()
 
-    video_id = _extract_id_from_snapchat_url(final_url)
+    has_watermark = not is_clean_snapchat_url(chosen_url)
     return {
         "platform": "snapchat",
         "id": video_id,
         "title": found.get("title", "Snapchat Spotlight Video"),
         "creator": found.get("creator"),
+        "creator_username": found.get("creator_username"),
         "thumbnail": found.get("thumbnail"),
         "duration": found.get("duration"),
         "width": found.get("width"),
         "height": found.get("height"),
         "webpage_url": final_url,
-        "download_url": found["download_url"],
+        "download_url": chosen_url,
+        "has_watermark": has_watermark,
         "filename": sanitize_filename(found.get("title", ""), video_id),
         "formats": [
             {
-                "format_id": "mp4-direct",
+                "format_id": "mp4-clean" if not has_watermark else "mp4-spotlight",
                 "ext": "mp4",
                 "width": found.get("width"),
                 "height": found.get("height"),
-                "url": found["download_url"],
+                "url": chosen_url,
                 "has_audio": True,
                 "has_video": True,
+                "has_watermark": has_watermark,
             }
         ],
     }
@@ -367,7 +451,45 @@ async def extract_snapchat(url: str) -> Optional[dict[str, Any]]:
         )
         if resp.status_code >= 400:
             return None
-        return parse_snapchat_html(resp.text, str(resp.url))
+
+        parsed = parse_snapchat_html(resp.text, str(resp.url))
+        if not parsed:
+            return None
+
+        if parsed["has_watermark"] and parsed.get("creator_username"):
+            uname = parsed["creator_username"]
+            vid_id = parsed["id"]
+            media_hash = extract_media_hash(parsed["download_url"])
+
+            candidate_pages = []
+            if vid_id and vid_id != "spotlight":
+                candidate_pages.append(f"https://www.snapchat.com/@{uname}/spotlight/{vid_id}")
+            candidate_pages.append(f"https://www.snapchat.com/@{uname}")
+
+            for page_url in candidate_pages:
+                try:
+                    p_resp = await session.get(
+                        page_url,
+                        headers=BROWSER_HEADERS,
+                        allow_redirects=True,
+                        proxies=proxies,
+                    )
+                    if p_resp.status_code >= 400:
+                        continue
+                    clean_url = _find_matching_clean_url_in_html(
+                        p_resp.text, vid_id, media_hash
+                    )
+                    if clean_url:
+                        parsed["download_url"] = clean_url
+                        parsed["has_watermark"] = False
+                        parsed["formats"][0]["format_id"] = "mp4-clean"
+                        parsed["formats"][0]["url"] = clean_url
+                        parsed["formats"][0]["has_watermark"] = False
+                        break
+                except Exception:
+                    continue
+
+        return parsed
 
 
 def _ytdlp_extract_sync(url: str) -> dict[str, Any]:
@@ -433,6 +555,7 @@ def _ytdlp_extract_sync(url: str) -> dict[str, Any]:
         "height": info.get("height"),
         "webpage_url": info.get("webpage_url") or url,
         "download_url": direct_url,
+        "has_watermark": ".27." in direct_url,
         "filename": sanitize_filename(title, video_id),
         "formats": formats_out[-10:],
     }
@@ -459,70 +582,199 @@ async def extract_video_info(url: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Routes
+# Embedded HTML Frontend
 # ---------------------------------------------------------------------------
-@app.get("/", response_class=HTMLResponse)
-async def root():
-    return """<!DOCTYPE html>
+EMBEDDED_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Snapchat Video Downloader</title>
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 20px; display: flex; justify-content: center; min-height: 100vh; align-items: flex-start; }
-    .card { width: 100%; max-width: 480px; background: #1e293b; padding: 22px; border-radius: 16px; box-shadow: 0 10px 25px rgba(0,0,0,.35); margin-top: 16px; }
-    h2 { margin: 0 0 6px 0; font-size: 1.3rem; }
-    p.sub { margin: 0 0 16px 0; font-size: 0.9rem; color: #94a3b8; }
-    input { width: 100%; box-sizing: border-box; padding: 13px; border-radius: 10px; border: 1px solid #334155; background: #0f172a; color: #fff; font-size: 15px; margin-bottom: 10px; }
-    button, a.btn { display: block; width: 100%; box-sizing: border-box; text-align: center; padding: 13px; border: none; border-radius: 10px; font-weight: 700; font-size: 15px; cursor: pointer; text-decoration: none; margin-top: 8px; }
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0f172a;
+      color: #f8fafc;
+      margin: 0;
+      padding: 16px;
+      display: flex;
+      justify-content: center;
+      min-height: 100vh;
+    }
+    .card {
+      width: 100%;
+      max-width: 480px;
+      background: #1e293b;
+      padding: 20px;
+      border-radius: 18px;
+      box-shadow: 0 12px 30px rgba(0,0,0,.4);
+      align-self: flex-start;
+      margin-top: 12px;
+    }
+    h2 { margin: 0 0 6px; font-size: 1.3rem; }
+    .sub { margin: 0 0 16px; font-size: 0.9rem; color: #94a3b8; }
+    .input-wrap { display: flex; gap: 8px; margin-bottom: 10px; }
+    input {
+      flex: 1;
+      min-width: 0;
+      padding: 13px;
+      border-radius: 10px;
+      border: 1px solid #334155;
+      background: #0f172a;
+      color: #fff;
+      font-size: 15px;
+    }
+    .paste-btn {
+      width: auto;
+      padding: 0 14px;
+      margin: 0;
+      background: #334155;
+      color: #f8fafc;
+      border: none;
+      border-radius: 10px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button, a.btn {
+      display: block;
+      width: 100%;
+      text-align: center;
+      padding: 13px;
+      border: none;
+      border-radius: 10px;
+      font-weight: 700;
+      font-size: 15px;
+      cursor: pointer;
+      text-decoration: none;
+      margin-top: 8px;
+    }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
     .primary { background: #facc15; color: #000; }
     .download { background: #22c55e; color: #000; }
     .secondary { background: #334155; color: #fff; }
-    video { width: 100%; border-radius: 12px; margin-top: 14px; background: #000; max-height: 440px; }
-    #status { margin-top: 12px; font-size: 14px; color: #cbd5e1; word-break: break-word; }
+    .meta { margin-top: 12px; font-size: 14px; color: #cbd5e1; word-break: break-word; }
+    .meta-sub { margin-top: 4px; font-size: 12px; color: #94a3b8; }
+    .badge {
+      display: inline-block;
+      margin-top: 8px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .clean { background: #14532d; color: #86efac; }
+    .wm { background: #78350f; color: #fde68a; }
+    video {
+      width: 100%;
+      border-radius: 12px;
+      margin-top: 14px;
+      background: #000;
+      max-height: 440px;
+    }
     .hidden { display: none; }
   </style>
 </head>
 <body>
   <div class="card">
     <h2>Snapchat Video Downloader</h2>
-    <p class="sub">Paste a public Snapchat Spotlight or video link below.</p>
-    <input id="url" type="url" placeholder="https://www.snapchat.com/spotlight/..." />
-    <button class="primary" onclick="fetchVideo()">Get Video</button>
-    <div id="status"></div>
+    <p class="sub">Paste a public Snapchat Spotlight, Story, or video link.</p>
+
+    <div class="input-wrap">
+      <input id="url" type="url" placeholder="https://www.snapchat.com/spotlight/..." />
+      <button class="paste-btn" type="button" onclick="pasteUrl()">Paste</button>
+    </div>
+
+    <button id="fetchBtn" class="primary" type="button" onclick="fetchVideo()">Get Video</button>
+
+    <div id="status" class="meta"></div>
+    <div id="metaSub" class="meta-sub"></div>
+    <div id="badgeWrap"></div>
+
     <div id="result" class="hidden">
       <video id="preview" controls playsinline></video>
-      <a id="dlProxy" class="btn download" href="#" download>Download MP4</a>
+      <a id="dlProxy" class="btn download" href="#" download>Download HD MP4</a>
       <a id="dlDirect" class="btn secondary" href="#" target="_blank" rel="noopener">Open Direct CDN Link</a>
     </div>
   </div>
+
   <script>
+    async function pasteUrl() {
+      try {
+        const text = await navigator.clipboard.readText();
+        if (text) document.getElementById('url').value = text.trim();
+      } catch {
+        document.getElementById('status').textContent = 'Long-press the input box and tap Paste.';
+      }
+    }
+
     async function fetchVideo() {
-      const url = document.getElementById('url').value.trim();
+      const urlInput = document.getElementById('url');
+      const fetchBtn = document.getElementById('fetchBtn');
       const status = document.getElementById('status');
+      const metaSub = document.getElementById('metaSub');
+      const badgeWrap = document.getElementById('badgeWrap');
       const result = document.getElementById('result');
-      if (!url) { status.textContent = 'Please paste a link first.'; return; }
+      const url = urlInput.value.trim();
+
+      if (!url) {
+        status.textContent = 'Please paste a link first.';
+        return;
+      }
+
+      fetchBtn.disabled = true;
+      fetchBtn.textContent = 'Loading...';
       status.textContent = 'Fetching video... (cold start on free Render may take ~30s)';
+      metaSub.textContent = '';
+      badgeWrap.innerHTML = '';
       result.classList.add('hidden');
+
       try {
         const res = await fetch('/api/info?url=' + encodeURIComponent(url));
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || 'Failed to fetch video');
+
         const videoEl = document.getElementById('preview');
         videoEl.src = data.download_url;
         if (data.thumbnail) videoEl.poster = data.thumbnail;
+
         document.getElementById('dlProxy').href = data.proxy_download_url;
         document.getElementById('dlDirect').href = data.download_url;
+
         status.textContent = data.title || 'Ready!';
+        const details = [];
+        if (data.creator) details.push('Creator: ' + data.creator);
+        if (data.duration) details.push('Duration: ' + data.duration + 's');
+        metaSub.textContent = details.join(' • ');
+
+        if (data.platform === 'snapchat') {
+          badgeWrap.innerHTML = data.has_watermark
+            ? '<span class="badge wm">Watermarked public stream (.27) — no clean stream exposed</span>'
+            : '<span class="badge clean">Clean HD stream (.1034) — No Watermark</span>';
+        }
+
         result.classList.remove('hidden');
       } catch (e) {
         status.textContent = 'Error: ' + e.message;
+      } finally {
+        fetchBtn.disabled = false;
+        fetchBtn.textContent = 'Get Video';
       }
     }
   </script>
 </body>
 </html>"""
+
+
+# ---------------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------------
+@app.get("/", response_class=HTMLResponse)
+async def root():
+    html_path = Path(__file__).resolve().parent / "index.html"
+    if html_path.is_file():
+        return html_path.read_text(encoding="utf-8")
+    return EMBEDDED_HTML
 
 
 @app.get("/health")
