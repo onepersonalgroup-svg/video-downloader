@@ -1,3 +1,7 @@
-flask
-yt-dlp
-gunicorn
+fastapi>=0.115.0,<0.137.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.7.0
+yt-dlp>=2026.10.0
+curl_cffi>=0.13.0
+httpx>=0.27.0
+beautifulsoup4>=4.12.0
