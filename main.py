@@ -15,7 +15,7 @@ from bs4 import BeautifulSoup
 from curl_cffi.requests import AsyncSession
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, HttpUrl
 
 # ---------------------------------------------------------------------------
@@ -37,7 +37,7 @@ BROWSER_HEADERS = {
 app = FastAPI(
     title="Video Downloader API",
     version="2.0.0",
-    description="Snapchat Spotlight & multi-platform public video downloader API",
+    description="Snapchat Spotlight & multi-platform public video downloader",
 )
 
 app.add_middleware(
@@ -50,7 +50,7 @@ app.add_middleware(
 
 
 # ---------------------------------------------------------------------------
-# Rate Limiting & Optional API Key
+# Rate Limiting & Optional API Key.
 # ---------------------------------------------------------------------------
 _rate_buckets: dict[str, deque[float]] = defaultdict(deque)
 
@@ -87,7 +87,7 @@ async def guard_request(
 
 
 # ---------------------------------------------------------------------------
-# Models & Helpers
+# Models & Security Helpers
 # ---------------------------------------------------------------------------
 class UrlRequest(BaseModel):
     url: HttpUrl
@@ -165,18 +165,17 @@ def _extract_id_from_snapchat_url(url: str) -> str:
     return match.group(1)[:24] if match else "spotlight"
 
 
+# ---------------------------------------------------------------------------
+# Snapchat Extractor (Primary) + yt-dlp (Fallback / Multi-Platform)
+# ---------------------------------------------------------------------------
 def _walk_json_for_snapchat_media(node: Any, found: dict[str, Any]) -> None:
-    """Recursively inspect Next.js / Spotlight JSON for video URL & metadata."""
     if isinstance(node, dict):
-        # Video URL keys used across Snapchat web payloads
         for key in ("contentUrl", "mediaUrl", "videoUrl"):
             val = node.get(key)
             if isinstance(val, str) and is_likely_video_url(val):
-                # Prefer sc-cdn.net / mp4
                 if not found.get("download_url") or "sc-cdn.net" in val:
                     found["download_url"] = val
 
-        # snapUrls object sometimes holds mediaUrl
         snap_urls = node.get("snapUrls")
         if isinstance(snap_urls, dict):
             for k in ("mediaUrl", "mp4Url", "url"):
@@ -209,9 +208,17 @@ def _walk_json_for_snapchat_media(node: Any, found: dict[str, Any]) -> None:
         if not found.get("creator"):
             creator = node.get("creator")
             if isinstance(creator, dict):
-                person = creator.get("personCreator") or creator.get("publicProfileInfo") or creator
+                person = (
+                    creator.get("personCreator")
+                    or creator.get("publicProfileInfo")
+                    or creator
+                )
                 if isinstance(person, dict):
-                    name = person.get("displayName") or person.get("name") or person.get("username")
+                    name = (
+                        person.get("displayName")
+                        or person.get("name")
+                        or person.get("username")
+                    )
                     if isinstance(name, str) and name.strip():
                         found["creator"] = name.strip()
 
@@ -265,7 +272,7 @@ def parse_snapchat_html(html: str, final_url: str) -> Optional[dict[str, Any]]:
 
         if not found.get("download_url"):
             cdn_matches = re.findall(
-                r"https://(?:cf-st|bolt-gcdn|cf-vod)\.sc-cdn\.net/[^\s\"'<>\\]+",
+                r"https://(?:cf-st|bolt-gcdn|cf-vod)\.sc-cdn\.net/[^\s\"'<>\\,}\]]+",
                 unescaped_html,
             )
             for candidate in cdn_matches:
@@ -306,7 +313,6 @@ def parse_snapchat_html(html: str, final_url: str) -> Optional[dict[str, Any]]:
     if not found.get("download_url"):
         return None
 
-    # Fill remaining metadata from OpenGraph tags
     if not found.get("title"):
         og_title = soup.find("meta", property="og:title")
         og_desc = soup.find("meta", property="og:description")
@@ -428,23 +434,21 @@ def _ytdlp_extract_sync(url: str) -> dict[str, Any]:
         "webpage_url": info.get("webpage_url") or url,
         "download_url": direct_url,
         "filename": sanitize_filename(title, video_id),
-        "formats": formats_out[-10:],  # Keep payload compact
+        "formats": formats_out[-10:],
     }
 
 
 async def extract_video_info(url: str) -> dict[str, Any]:
     clean_url = await validate_public_url(url)
 
-    # 1. Use custom Chrome-impersonated Snapchat extractor first
     if is_snapchat_url(clean_url):
         try:
             snap_data = await extract_snapchat(clean_url)
             if snap_data:
                 return snap_data
         except Exception:
-            pass  # Fall through to yt-dlp
+            pass
 
-    # 2. Fallback / multi-platform extractor via yt-dlp
     try:
         return await asyncio.to_thread(_ytdlp_extract_sync, clean_url)
     except Exception as exc:
@@ -457,9 +461,68 @@ async def extract_video_info(url: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
-@app.get("/")
+@app.get("/", response_class=HTMLResponse)
 async def root():
-    return {"status": "ok", "message": "Video Downloader API Running"}
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Snapchat Video Downloader</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 20px; display: flex; justify-content: center; min-height: 100vh; align-items: flex-start; }
+    .card { width: 100%; max-width: 480px; background: #1e293b; padding: 22px; border-radius: 16px; box-shadow: 0 10px 25px rgba(0,0,0,.35); margin-top: 16px; }
+    h2 { margin: 0 0 6px 0; font-size: 1.3rem; }
+    p.sub { margin: 0 0 16px 0; font-size: 0.9rem; color: #94a3b8; }
+    input { width: 100%; box-sizing: border-box; padding: 13px; border-radius: 10px; border: 1px solid #334155; background: #0f172a; color: #fff; font-size: 15px; margin-bottom: 10px; }
+    button, a.btn { display: block; width: 100%; box-sizing: border-box; text-align: center; padding: 13px; border: none; border-radius: 10px; font-weight: 700; font-size: 15px; cursor: pointer; text-decoration: none; margin-top: 8px; }
+    .primary { background: #facc15; color: #000; }
+    .download { background: #22c55e; color: #000; }
+    .secondary { background: #334155; color: #fff; }
+    video { width: 100%; border-radius: 12px; margin-top: 14px; background: #000; max-height: 440px; }
+    #status { margin-top: 12px; font-size: 14px; color: #cbd5e1; word-break: break-word; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Snapchat Video Downloader</h2>
+    <p class="sub">Paste a public Snapchat Spotlight or video link below.</p>
+    <input id="url" type="url" placeholder="https://www.snapchat.com/spotlight/..." />
+    <button class="primary" onclick="fetchVideo()">Get Video</button>
+    <div id="status"></div>
+    <div id="result" class="hidden">
+      <video id="preview" controls playsinline></video>
+      <a id="dlProxy" class="btn download" href="#" download>Download MP4</a>
+      <a id="dlDirect" class="btn secondary" href="#" target="_blank" rel="noopener">Open Direct CDN Link</a>
+    </div>
+  </div>
+  <script>
+    async function fetchVideo() {
+      const url = document.getElementById('url').value.trim();
+      const status = document.getElementById('status');
+      const result = document.getElementById('result');
+      if (!url) { status.textContent = 'Please paste a link first.'; return; }
+      status.textContent = 'Fetching video... (cold start on free Render may take ~30s)';
+      result.classList.add('hidden');
+      try {
+        const res = await fetch('/api/info?url=' + encodeURIComponent(url));
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Failed to fetch video');
+        const videoEl = document.getElementById('preview');
+        videoEl.src = data.download_url;
+        if (data.thumbnail) videoEl.poster = data.thumbnail;
+        document.getElementById('dlProxy').href = data.proxy_download_url;
+        document.getElementById('dlDirect').href = data.download_url;
+        status.textContent = data.title || 'Ready!';
+        result.classList.remove('hidden');
+      } catch (e) {
+        status.textContent = 'Error: ' + e.message;
+      }
+    }
+  </script>
+</body>
+</html>"""
 
 
 @app.get("/health")
